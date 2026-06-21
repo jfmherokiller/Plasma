@@ -181,12 +181,17 @@ endif(PLASMA_EXTERNAL_RELEASE)
 
 # Pipeline Renderers
 cmake_dependent_option(PLASMA_PIPELINE_DX "Enable DirectX rendering pipeline?" ON "DirectX_FOUND" OFF)
+cmake_dependent_option(PLASMA_PIPELINE_DX12 "Enable Direct3D 12 rendering pipeline (experimental)?" OFF "WIN32" OFF)
 cmake_dependent_option(PLASMA_PIPELINE_GL "Enable OpenGL rendering pipeline?" ON "TARGET epoxy::epoxy" OFF)
 cmake_dependent_option(PLASMA_PIPELINE_METAL "Enable Metal rendering pipeline?" ON "TARGET Metal::Metal AND CMAKE_Metal_COMPILER" OFF)
 
 if(PLASMA_PIPELINE_DX)
     add_definitions(-DPLASMA_PIPELINE_DX)
 endif(PLASMA_PIPELINE_DX)
+
+if(PLASMA_PIPELINE_DX12)
+    add_definitions(-DPLASMA_PIPELINE_DX12)
+endif(PLASMA_PIPELINE_DX12)
 
 if(PLASMA_PIPELINE_GL)
     add_definitions(-DPLASMA_PIPELINE_GL)

@@ -145,6 +145,9 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 #ifdef PLASMA_PIPELINE_DX
     #include "pfDXPipeline/plDXPipeline.h"
 #endif
+#ifdef PLASMA_PIPELINE_DX12
+    #include "pfDX12Pipeline/plDX12Pipeline.h"
+#endif
 #include "pfGameGUIMgr/pfGameGUIMgr.h"
 #include "pfGameMgr/pfGameMgr.h"
 #ifdef PLASMA_PIPELINE_GL
@@ -484,6 +487,11 @@ plPipeline* plClient::ICreatePipeline(hsDisplayHndl disp, hsWindowHndl hWnd, con
 #ifdef PLASMA_PIPELINE_DX
     if (renderer == hsG3DDeviceSelector::kDevTypeDirect3D)
         return new plDXPipeline(hWnd, devMode);
+#endif
+
+#ifdef PLASMA_PIPELINE_DX12
+    if (renderer == hsG3DDeviceSelector::kDevTypeDirectX12)
+        return new plDX12Pipeline(disp, hWnd, devMode);
 #endif
 
 #ifdef PLASMA_PIPELINE_GL

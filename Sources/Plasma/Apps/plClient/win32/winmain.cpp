@@ -999,7 +999,11 @@ uint32_t ParseRendererArgument(const ST::string& requested)
         {"dx"_st, hsG3DDeviceSelector::kDevTypeDirect3D},
         {"d3d"_st, hsG3DDeviceSelector::kDevTypeDirect3D},
         {"opengl"_st, hsG3DDeviceSelector::kDevTypeOpenGL},
-        {"gl"_st, hsG3DDeviceSelector::kDevTypeOpenGL}};
+        {"gl"_st, hsG3DDeviceSelector::kDevTypeOpenGL},
+        {"directx12"_st, hsG3DDeviceSelector::kDevTypeDirectX12},
+        {"direct3d12"_st, hsG3DDeviceSelector::kDevTypeDirectX12},
+        {"dx12"_st, hsG3DDeviceSelector::kDevTypeDirectX12},
+        {"d3d12"_st, hsG3DDeviceSelector::kDevTypeDirectX12}};
 
     auto it = args.find(requested);
     if (it != args.end())

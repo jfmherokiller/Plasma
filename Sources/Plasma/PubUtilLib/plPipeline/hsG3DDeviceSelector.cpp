@@ -347,6 +347,7 @@ bool hsG3DDeviceSelector::GetRequested(hsG3DDeviceModeRecord *dmr, uint32_t devT
 
     hsG3DDeviceRecord* iTnL = nullptr;
     hsG3DDeviceRecord* iD3D = nullptr;
+    hsG3DDeviceRecord* iDX12 = nullptr;
     hsG3DDeviceRecord* iMetal2 = nullptr;
     hsG3DDeviceRecord* iMetal3 = nullptr;
     hsG3DDeviceRecord* iOpenGL = nullptr;
@@ -378,6 +379,11 @@ bool hsG3DDeviceSelector::GetRequested(hsG3DDeviceModeRecord *dmr, uint32_t devT
                 iOpenGL = &record;
             break;
 
+        case kDevTypeDirectX12:
+            if (iDX12 == nullptr || force)
+                iDX12 = &record;
+            break;
+
         case kDevTypeMetal2:
             if (iMetal2 == nullptr || force)
                 iMetal2 = &record;
@@ -390,7 +396,9 @@ bool hsG3DDeviceSelector::GetRequested(hsG3DDeviceModeRecord *dmr, uint32_t devT
         }
     }
 
-    // Pick a default device (Priority D3D T&L, D3D HAL, Metal, OpenGL)
+    // Pick a default device (Priority D3D T&L, D3D HAL, Metal, OpenGL, DX12)
+    // DX12 is intentionally last: it's an experimental backend that should only
+    // be used when explicitly requested, not auto-selected over the proven ones.
     if (iTnL != nullptr)
         device = iTnL;
     else if (iD3D != nullptr)
@@ -401,6 +409,8 @@ bool hsG3DDeviceSelector::GetRequested(hsG3DDeviceModeRecord *dmr, uint32_t devT
         device = iMetal2;
     else if (iOpenGL != nullptr)
         device = iOpenGL;
+    else if (iDX12 != nullptr)
+        device = iDX12;
     else
         return false;
 
