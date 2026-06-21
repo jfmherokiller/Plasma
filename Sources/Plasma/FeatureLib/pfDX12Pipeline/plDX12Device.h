@@ -111,6 +111,7 @@ protected:
     bool                fVSync;
     float               fClearColor[4];
     bool                fInited;
+    bool                fRecording;     // true between BeginFrame() and EndFrame()
 
 public:
     plDX12Device();

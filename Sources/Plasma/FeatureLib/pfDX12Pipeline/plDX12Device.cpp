@@ -44,6 +44,10 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 
 #include <string_theory/format>
 
+#ifndef PLASMA_EXTERNAL_RELEASE
+#   include <dxgidebug.h>
+#endif
+
 using Microsoft::WRL::ComPtr;
 
 // Convenience: bail out of InitDevice with an error message on a failed HRESULT.
@@ -66,7 +70,8 @@ plDX12Device::plDX12Device()
       fWidth(),
       fHeight(),
       fVSync(),
-      fInited(false)
+      fInited(false),
+      fRecording(false)
 {
     for (UINT i = 0; i < kNumFrames; ++i)
         fFenceValues[i] = 0;
@@ -235,7 +240,7 @@ bool plDX12Device::ICreateSwapChainResources()
 
 void plDX12Device::BeginFrame()
 {
-    if (!fInited)
+    if (!fInited || fRecording)
         return;
 
     fCmdAllocators[fFrameIndex]->Reset();
@@ -257,6 +262,8 @@ void plDX12Device::BeginFrame()
 
     // Initial clear so the frame always has defined contents.
     fCmdList->ClearRenderTargetView(rtvHandle, fClearColor, 0, nullptr);
+
+    fRecording = true;
 }
 
 void plDX12Device::Clear(const float color[4])
@@ -271,6 +278,12 @@ void plDX12Device::Clear(const float color[4])
         fClearColor[3] = color[3];
     }
 
+    // Clears can only be recorded inside an open frame. When called outside one
+    // (e.g. plClient sets the clear color during pipeline setup), just remember
+    // the color; the next BeginFrame() will apply it.
+    if (!fRecording)
+        return;
+
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = fRtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtvHandle.ptr += SIZE_T(fFrameIndex) * fRtvDescriptorSize;
     fCmdList->ClearRenderTargetView(rtvHandle, fClearColor, 0, nullptr);
@@ -278,7 +291,7 @@ void plDX12Device::Clear(const float color[4])
 
 void plDX12Device::EndFrame()
 {
-    if (!fInited)
+    if (!fInited || !fRecording)
         return;
 
     // Transition back to present.
@@ -292,6 +305,7 @@ void plDX12Device::EndFrame()
     fCmdList->ResourceBarrier(1, &barrier);
 
     fCmdList->Close();
+    fRecording = false;
 
     ID3D12CommandList* lists[] = { fCmdList.Get() };
     fCmdQueue->ExecuteCommandLists(_countof(lists), lists);
@@ -346,6 +360,8 @@ void plDX12Device::Resize(uint32_t width, uint32_t height)
 
 void plDX12Device::Shutdown()
 {
+    const bool wasInited = fInited;
+
     if (fInited)
         WaitForGPU();
 
@@ -367,6 +383,26 @@ void plDX12Device::Shutdown()
     fFactory.Reset();
 
     fInited = false;
+
+#ifndef PLASMA_EXTERNAL_RELEASE
+    // Now that we've dropped every object we own, ask DXGI to report anything
+    // still alive. With IGNORE_INTERNAL a clean shutdown reports nothing;
+    // anything listed is a leak we introduced. Output goes to the attached
+    // debugger / DebugView and requires the "Graphics Tools" optional feature.
+    if (wasInited) {
+        // Bracket markers so it's clear in DebugView whether this path ran:
+        // any "Live ID3D12*/IDXGI*" lines between the two markers are real leaks;
+        // no lines between them means a clean shutdown.
+        OutputDebugStringW(L"[plDX12Device] ---- BEGIN live-object report (clean == nothing listed) ----\n");
+        ComPtr<IDXGIDebug1> dxgiDebug;
+        if (SUCCEEDED(DXGIGetDebugInterface1(0, IID_PPV_ARGS(&dxgiDebug)))) {
+            dxgiDebug->ReportLiveObjects(DXGI_DEBUG_ALL, DXGI_DEBUG_RLO_ALL);
+        } else {
+            OutputDebugStringW(L"[plDX12Device] DXGIGetDebugInterface1 failed (Graphics Tools missing?)\n");
+        }
+        OutputDebugStringW(L"[plDX12Device] ---- END live-object report ----\n");
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------
