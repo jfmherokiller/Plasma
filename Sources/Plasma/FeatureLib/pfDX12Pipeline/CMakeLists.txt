@@ -1,4 +1,5 @@
 set(pfDX12Pipeline_SOURCES
+    plDX12BufferRefs.cpp
     plDX12Device.cpp
     plDX12DeviceRefs.cpp
     plDX12Enumerate.cpp
@@ -7,6 +8,7 @@ set(pfDX12Pipeline_SOURCES
 )
 
 set(pfDX12Pipeline_HEADERS
+    plDX12BufferRefs.h
     plDX12Device.h
     plDX12DeviceRef.h
     plDX12Pipeline.h
@@ -29,6 +31,7 @@ target_link_libraries(pfDX12Pipeline
         d3d12
         dxgi
         dxguid
+        d3dcompiler
     INTERFACE
         pnFactory
 )

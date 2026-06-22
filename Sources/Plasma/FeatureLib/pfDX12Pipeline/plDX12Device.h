@@ -50,11 +50,26 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 #include <wrl/client.h>
 
 #include <string_theory/string>
+#include <vector>
 
 #include "hsMatrix44.h"
+#include "plDX12BufferRefs.h"
 
 class plDX12Pipeline;
 class plRenderTarget;
+class plGBufferGroup;
+class plBitmap;
+class plMipmap;
+
+// Blend modes the world pass supports (one PSO variant each). Derived from a
+// span's material layer blend flags in plDX12Pipeline::RenderSpans.
+enum plDX12WorldBlend {
+    kDX12BlendOpaque = 0,   // no blending, depth write on
+    kDX12BlendAlpha,        // src.a, 1-src.a   (standard transparency)
+    kDX12BlendAdd,          // src.a, 1          (additive / glow)
+    kDX12BlendMult,         // dst,   0          (modulate)
+    kNumDX12WorldBlends
+};
 
 /**
  * Low-level Direct3D 12 device wrapper for the Plasma DX12 pipeline.
@@ -95,13 +110,17 @@ protected:
     UINT                fRtvDescriptorSize;
     ComPtrResource      fBackBuffers[kNumFrames];
 
+    // Depth/stencil buffer (single shared depth target)
+    ComPtrHeap          fDsvHeap;
+    ComPtrResource      fDepthBuffer;
+
     // Command recording (one allocator per frame so we don't reset in flight)
     ComPtrAllocator     fCmdAllocators[kNumFrames];
     ComPtrGfxCmdList    fCmdList;
 
-    // Synchronization
+    // Synchronization (single monotonic fence value; we fully stall each frame)
     ComPtrFence         fFence;
-    UINT64              fFenceValues[kNumFrames];
+    UINT64              fFenceValue;
     HANDLE              fFenceEvent;
 
     UINT                fFrameIndex;
@@ -113,6 +132,25 @@ protected:
     bool                fInited;
     bool                fRecording;     // true between BeginFrame() and EndFrame()
 
+    // --- World geometry pass: one root sig (MVP + material-color root constants
+    //     + SRV table) and one PSO per blend mode. Position is always at offset 0
+    //     and diffuse at offset 24 for static verts, so a single input layout
+    //     covers every vertex format. ---
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> fWorldRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> fWorldPSO[kNumDX12WorldBlends];
+    bool                                        fWorldReady;
+
+    // --- Texture support (Phase 2): one shader-visible SRV heap (bump-allocated),
+    //     a 1x1 white fallback, and a list keeping upload staging buffers alive
+    //     until the frame's GPU work completes. ---
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> fSrvHeap;
+    UINT                                         fSrvIncrement;
+    uint32_t                                     fSrvCapacity;
+    uint32_t                                     fSrvNextFree;
+    ComPtrResource                               fWhiteTexture;
+    uint32_t                                     fWhiteSrvSlot;
+    std::vector<ComPtrResource>                  fPendingUploads;
+
 public:
     plDX12Device();
     ~plDX12Device();
@@ -121,7 +159,19 @@ public:
     void            SetPipeline(plDX12Pipeline* pipe) { fPipeline = pipe; }
 
     bool            IsInited() const { return fInited; }
+    bool            IsRecording() const { return fRecording; }
+    bool            IsWorldReady() const { return fWorldReady; }
     ID3D12Device*   GetDevice() const { return fD3DDevice.Get(); }
+
+    // --- World geometry pass (Phase 2) -------------------------------------
+    /** Bind the world root signature + PSO + triangle-list topology. Call once
+     *  before a batch of DrawIndexedSpan() calls. */
+    void SetupWorldPass();
+    /** Draw one indexed span: push the MVP (16 floats, row-major) as root
+     *  constants, bind the texture SRV + buffers, and issue a DrawIndexedInstanced. */
+    void DrawIndexedSpan(const D3D12_VERTEX_BUFFER_VIEW& vb, const D3D12_INDEX_BUFFER_VIEW& ib,
+                         const float* mvp, const float* matColor, D3D12_GPU_DESCRIPTOR_HANDLE texSrv,
+                         int blendMode, uint32_t indexCount, uint32_t startIndex);
 
     /**
      * Create the D3D12 device, command queue, swapchain and per-frame
@@ -159,12 +209,39 @@ public:
     void SetWorldToCameraMatrix(const hsMatrix44& src);
     void SetLocalToWorldMatrix(const hsMatrix44& src);
 
-    // Resource reference types tracked by pl3DPipeline. Only ever referenced
-    // by pointer in the base template, so forward declarations are enough for
-    // now; they'll be fleshed out when we implement buffer/texture uploads.
-    struct VertexBufferRef;
-    struct IndexBufferRef;
-    struct TextureRef;
+    // Resource reference types tracked by pl3DPipeline.
+    typedef plDX12VertexBufferRef VertexBufferRef;
+    typedef plDX12IndexBufferRef  IndexBufferRef;
+    typedef plDX12TextureRef      TextureRef;
+
+    // --- Texture management (Phase 2) --------------------------------------
+    /** Pick the DXGI format for a bitmap and mark the ref dirty. */
+    void SetupTextureRef(plBitmap* img, TextureRef* tRef);
+    /** Create the GPU texture, upload level 0, and create its SRV. Records the
+     *  upload copy onto the current command list (must be mid-frame). */
+    void MakeTextureRef(TextureRef* tRef, plMipmap* img);
+    /** GPU descriptor handle for a texture ref's SRV, or the white fallback. */
+    D3D12_GPU_DESCRIPTOR_HANDLE GetTextureGpuHandle(const TextureRef* tRef) const;
+
+    // --- Geometry buffer management (Phase 1) -------------------------------
+    // Mirrors the DX9/Metal contract used by plPipeline::CheckVertex/IndexBufferRef.
+
+    /** Initialize a fresh vertex buffer ref from its owning group/index. */
+    void SetupVertexBufferRef(plGBufferGroup* owner, uint32_t idx, VertexBufferRef* vRef);
+    /** Ensure a static (non-volatile) vertex buffer ref has its GPU buffer filled. */
+    void CheckStaticVertexBuffer(VertexBufferRef* vRef, plGBufferGroup* owner, uint32_t idx);
+    /** Allocate + upload the GPU vertex buffer (interleaving cells as needed). */
+    void FillVertexBufferRef(VertexBufferRef* ref, plGBufferGroup* group, uint32_t idx);
+
+    /** Initialize a fresh index buffer ref from its owning group/index. */
+    void SetupIndexBufferRef(plGBufferGroup* owner, uint32_t idx, IndexBufferRef* iRef);
+    /** Mark the index ref dirty so it gets (re)filled. */
+    void CheckIndexBuffer(IndexBufferRef* iRef);
+    /** Allocate + upload the GPU index buffer. */
+    void FillIndexBufferRef(IndexBufferRef* iRef, plGBufferGroup* owner, uint32_t idx);
+
+    /** Vertex stride in bytes for a given plGBufferGroup vertex format. */
+    static uint32_t IGetBufferFormatSize(uint8_t format);
 
     ST::string GetErrorString() const { return fErrorMsg; }
 
@@ -176,6 +253,24 @@ private:
     bool IGetHardwareAdapter(IDXGIFactory4* factory, IDXGIAdapter1** outAdapter);
 
     bool ICreateSwapChainResources();
+
+    /** Create (or recreate) the depth/stencil buffer + DSV at the current size. */
+    bool ICreateDepthBuffer();
+
+    /** Create a CPU-writable upload-heap buffer of the given size. For Phase 1
+     *  we bind these directly as vertex/index buffers (simple, correct; not
+     *  the fastest). A later pass can move static data to default-heap VRAM. */
+    bool ICreateUploadBuffer(uint32_t size, Microsoft::WRL::ComPtr<ID3D12Resource>& outResource);
+
+    /** Build the world root signature + PSO used to draw scene geometry. */
+    bool ICreateWorldPipeline();
+
+    /** Create the shader-visible SRV heap + 1x1 white fallback texture. */
+    bool ICreateTextureSupport();
+    /** Bump-allocate an SRV slot; returns plDX12TextureRef::kInvalidSlot if full. */
+    uint32_t IAllocSrvSlot();
+    D3D12_CPU_DESCRIPTOR_HANDLE ISrvCpuHandle(uint32_t slot) const;
+    D3D12_GPU_DESCRIPTOR_HANDLE ISrvGpuHandle(uint32_t slot) const;
 };
 
 #endif // _plDX12Device_h_

@@ -51,9 +51,18 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 
 #include <string_theory/string>
 
+#include "hsColorRGBA.h"
+
 #include "plPipeline/hsWinRef.h"
 #include "plStatusLog/plStatusLog.h"
 #include "plSurface/hsGMaterial.h"
+#include "plSurface/plLayerInterface.h"
+#include "hsGMatState.h"
+#include "plDrawable/plGBufferGroup.h"
+#include "plDrawable/plDrawableSpans.h"
+#include "plDrawable/plSpanTypes.h"
+#include "plGImage/plMipmap.h"
+#include "plScene/plRenderRequest.h"
 
 #include "plDX12Pipeline.h"
 #include "plDX12PlateManager.h"
@@ -64,6 +73,12 @@ plDX12Pipeline::plDX12Pipeline(hsDisplayHndl display, hsWindowHndl window, const
     : pl3DPipeline(devMode),
       fInSceneRender(false)
 {
+    // NOTE: the base pl3DPipeline ctor initializes fVtxBuffRefList and
+    // fIdxBuffRefList but NOT fTextureRefList (latent base bug). It holds
+    // garbage until set, so the first texture ref Link() would dereference a
+    // bad list head and crash. Null it before anything links.
+    fTextureRefList = nullptr;
+
     fDevice.SetPipeline(this);
 
     fDevice.SetClearColor(0.f, 0.f, 0.f, 1.f);
@@ -86,16 +101,34 @@ plDX12Pipeline::~plDX12Pipeline()
 
 bool plDX12Pipeline::PreRender(plDrawable* drawable, std::vector<int16_t>& visList, plVisMgr* visMgr)
 {
-    return false;
+    plDrawableSpans* ds = plDrawableSpans::ConvertNoRef(drawable);
+    if (!ds)
+        return false;
+
+    if ((ds->GetType() & fView.GetDrawableTypeMask()) == 0)
+        return false;
+
+    fView.GetVisibleSpans(ds, visList, visMgr);
+
+    return visList.size() > 0;
 }
 
 bool plDX12Pipeline::PrepForRender(plDrawable* drawable, std::vector<int16_t>& visList, plVisMgr* visMgr)
 {
-    return false;
+    plDrawableSpans* ice = plDrawableSpans::ConvertNoRef(drawable);
+    if (!ice)
+        return false;
+
+    // TODO (Phase 2+): lighting + face sorting. Untextured first cut skips them.
+    return true;
 }
 
 void plDX12Pipeline::Render(plDrawable* d, const std::vector<int16_t>& visList)
-{}
+{
+    plDrawableSpans* ds = plDrawableSpans::ConvertNoRef(d);
+    if (ds)
+        RenderSpans(ds, visList);
+}
 
 plTextFont* plDX12Pipeline::MakeTextFont(ST::string face, uint16_t size)
 {
@@ -103,10 +136,49 @@ plTextFont* plDX12Pipeline::MakeTextFont(ST::string face, uint16_t size)
 }
 
 void plDX12Pipeline::CheckVertexBufferRef(plGBufferGroup* owner, uint32_t idx)
-{}
+{
+    // Do we already have a device ref at this index?
+    plDX12VertexBufferRef* vRef = static_cast<plDX12VertexBufferRef*>(owner->GetVertexBufferRef(idx));
+
+    if (!vRef) {
+        vRef = new plDX12VertexBufferRef();
+        fDevice.SetupVertexBufferRef(owner, idx, vRef);
+    }
+
+    if (!vRef->IsLinked())
+        vRef->Link(&fVtxBuffRefList);
+
+    if (!vRef->Volatile()) {
+        // Static geometry: allocate + upload its GPU vertex buffer once.
+        fDevice.CheckStaticVertexBuffer(vRef, owner, idx);
+        hsAssert(!vRef->IsDirty(), "Non-volatile vertex buffers should never get dirty");
+    } else {
+        // Volatile/skinned geometry is uploaded per-frame in RenderSpans
+        // (Phase 2). For now just ensure the CPU staging copy exists.
+        if (!vRef->fData && (vRef->fFormat != owner->GetVertexFormat())) {
+            vRef->fData = new uint8_t[vRef->fCount * vRef->fVertexSize];
+            // TODO (Phase 2): FillVolatileVertexBufferRef once dynamic VBs land.
+        }
+    }
+}
 
 void plDX12Pipeline::CheckIndexBufferRef(plGBufferGroup* owner, uint32_t idx)
-{}
+{
+    plDX12IndexBufferRef* iRef = static_cast<plDX12IndexBufferRef*>(owner->GetIndexBufferRef(idx));
+
+    if (!iRef) {
+        iRef = new plDX12IndexBufferRef();
+        fDevice.SetupIndexBufferRef(owner, idx, iRef);
+    }
+
+    if (!iRef->IsLinked())
+        iRef->Link(&fIdxBuffRefList);
+
+    fDevice.CheckIndexBuffer(iRef);
+
+    if (iRef->IsDirty())
+        fDevice.FillIndexBufferRef(iRef, owner, idx);
+}
 
 bool plDX12Pipeline::OpenAccess(plAccessSpan& dst, plDrawableSpans* d, const plVertexSpan* span, bool readOnly)
 {
@@ -119,13 +191,76 @@ bool plDX12Pipeline::CloseAccess(plAccessSpan& acc)
 }
 
 void plDX12Pipeline::CheckTextureRef(plLayerInterface* lay)
-{}
+{
+    plBitmap* bitmap = lay->GetTexture();
+    if (!bitmap)
+        return;
+
+    plDX12TextureRef* ref = static_cast<plDX12TextureRef*>(bitmap->GetDeviceRef());
+    if (!ref) {
+        ref = new plDX12TextureRef();
+        fDevice.SetupTextureRef(bitmap, ref);
+    }
+
+    if (!ref->IsLinked())
+        ref->Link(&fTextureRefList);
+
+    if (ref->IsDirty()) {
+        // Only flat 2D mipmaps are handled for now (no cube maps).
+        plMipmap* mip = plMipmap::ConvertNoRef(bitmap);
+        if (mip)
+            fDevice.MakeTextureRef(ref, mip);
+    }
+}
 
 void plDX12Pipeline::PushRenderRequest(plRenderRequest* req)
-{}
+{
+    // Save the current local-to-world so the request doesn't disturb it.
+    hsMatrix44 l2w = fView.GetLocalToWorld();
+    hsMatrix44 w2l = fView.GetWorldToLocal();
+
+    fViewStack.push(fView);
+
+    // Adopt the request's camera/projection - this is how GUI dialogs set up
+    // their own view. Without it, requests render with a stale/garbage camera.
+    SetViewTransform(req->GetViewTransform());
+
+    PushRenderTarget(req->GetRenderTarget());
+    fView.fRenderState = req->GetRenderState();
+
+    fView.fRenderRequest = req;
+    hsRefCnt_SafeRef(fView.fRenderRequest);
+
+    SetDrawableTypeMask(req->GetDrawableMask());
+    SetSubDrawableTypeMask(req->GetSubDrawableMask());
+
+    float depth = req->GetClearDepth();
+    fView.SetClear(&req->GetClearColor(), &depth);
+
+    if (req->GetOverrideMat())
+        PushOverrideMaterial(req->GetOverrideMat());
+
+    fView.SetWorldToLocal(w2l);
+    fView.SetLocalToWorld(l2w);
+
+    RefreshMatrices();
+
+    if (req->GetIgnoreOccluders())
+        fView.SetMaxCullNodes(0);
+}
 
 void plDX12Pipeline::PopRenderRequest(plRenderRequest* req)
-{}
+{
+    if (req->GetOverrideMat())
+        PopOverrideMaterial(nullptr);
+
+    hsRefCnt_SafeUnRef(fView.fRenderRequest);
+    fView = fViewStack.top();
+    fViewStack.pop();
+
+    PopRenderTarget();
+    fView.fXformResetFlags = fView.kResetProjection | fView.kResetCamera;
+}
 
 void plDX12Pipeline::ClearRenderTarget(plDrawable* d)
 {}
@@ -146,11 +281,16 @@ hsGDeviceRef* plDX12Pipeline::MakeRenderTargetRef(plRenderTarget* owner)
 }
 
 void plDX12Pipeline::PushRenderTarget(plRenderTarget* target)
-{}
+{
+    // Base manages the render-target stack and notifies the device. For now the
+    // device only renders to the back buffer (null target); offscreen targets
+    // need MakeRenderTargetRef (TODO).
+    pl3DPipeline::PushRenderTarget(target);
+}
 
 plRenderTarget* plDX12Pipeline::PopRenderTarget()
 {
-    return nullptr;
+    return pl3DPipeline::PopRenderTarget();
 }
 
 bool plDX12Pipeline::BeginRender()
@@ -260,4 +400,84 @@ void plDX12Pipeline::ResetDisplayDevice(int Width, int Height, int ColorDepth, b
 {}
 
 void plDX12Pipeline::RenderSpans(plDrawableSpans* ice, const std::vector<int16_t>& visList)
-{}
+{
+    if (!fDevice.IsRecording() || !fDevice.IsWorldReady())
+        return;
+
+    const std::vector<plSpan*>& spans = ice->GetSpanArray();
+
+    fDevice.SetupWorldPass();
+
+    // Read the camera transforms straight from the view (the engine sets these
+    // up before Render); we combine per-span with the span's local-to-world.
+    const hsMatrix44 projToNDC  = IGetCameraToNDC();
+    const hsMatrix44 worldToCam = fView.GetWorldToCamera();
+
+    for (int16_t visIdx : visList) {
+        plSpan* baseSpan = spans[visIdx];
+
+        // Only indexed (icicle) spans have the vertex/index buffers we draw.
+        if (!(baseSpan->fTypeMask & plSpan::kIcicleSpan))
+            continue;
+
+        plIcicle* span = static_cast<plIcicle*>(baseSpan);
+
+        plGBufferGroup* group = ice->GetBufferGroup(span->fGroupIdx);
+        CheckVertexBufferRef(group, span->fVBufferIdx);
+        CheckIndexBufferRef(group, span->fIBufferIdx);
+
+        plDX12VertexBufferRef* vRef =
+            static_cast<plDX12VertexBufferRef*>(ice->GetVertexRef(span->fGroupIdx, span->fVBufferIdx));
+        plDX12IndexBufferRef* iRef =
+            static_cast<plDX12IndexBufferRef*>(ice->GetIndexRef(span->fGroupIdx, span->fIBufferIdx));
+
+        // Skip spans without an uploaded GPU buffer (e.g. volatile/skinned,
+        // which aren't handled yet).
+        if (!vRef || !iRef || !vRef->fBuffer || !iRef->fBuffer)
+            continue;
+
+        // Resolve the base-layer texture + blend mode for this span's material
+        // (first cut: layer 0 only; falls back to a white texture if none).
+        plDX12TextureRef* texRef = nullptr;
+        int blendMode = kDX12BlendOpaque;
+        float matColor[4] = { 1.f, 1.f, 1.f, 1.f };
+        hsGMaterial* material = ice->GetMaterial(span->fMaterialIdx);
+        if (material && material->GetNumLayers() > 0) {
+            plLayerInterface* layer = material->GetLayer(0);
+            if (layer) {
+                const uint32_t bf = layer->GetBlendFlags();
+                if (bf & hsGMatState::kBlendAlpha)
+                    blendMode = kDX12BlendAlpha;
+                else if (bf & (hsGMatState::kBlendAdd | hsGMatState::kBlendAddColorTimesAlpha))
+                    blendMode = kDX12BlendAdd;
+                else if (bf & hsGMatState::kBlendMult)
+                    blendMode = kDX12BlendMult;
+
+                if (layer->GetTexture()) {
+                    CheckTextureRef(layer);
+                    texRef = static_cast<plDX12TextureRef*>(layer->GetTexture()->GetDeviceRef());
+                }
+
+                // Color/opacity modulation. Alpha is always the layer opacity
+                // (this is what makes the opacity-0 panel quads vanish instead of
+                // rendering as opaque white). For untextured spans, take rgb from
+                // the material color; textured spans keep rgb=white so the texture
+                // shows through (their material color is black here).
+                matColor[3] = layer->GetOpacity();
+                if (!texRef) {
+                    const hsColorRGBA& c = layer->GetPreshadeColor();
+                    matColor[0] = c.r;
+                    matColor[1] = c.g;
+                    matColor[2] = c.b;
+                }
+            }
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE texSrv = fDevice.GetTextureGpuHandle(texRef);
+
+        // MVP = projection * worldToCamera * localToWorld (Plasma M*v convention).
+        hsMatrix44 mvp = projToNDC * worldToCam * span->fLocalToWorld;
+
+        fDevice.DrawIndexedSpan(vRef->fView, iRef->fView, &mvp.fMap[0][0], matColor, texSrv, blendMode,
+                                span->fILength, span->fIPackedIdx);
+    }
+}

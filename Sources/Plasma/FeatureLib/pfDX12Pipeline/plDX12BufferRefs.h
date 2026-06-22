@@ -55,6 +55,29 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 #include <wrl/client.h>
 
 class plGBufferGroup;
+class plBitmap;
+
+//// plDX12TextureRef /////////////////////////////////////////////////////////
+class plDX12TextureRef : public plDX12DeviceRef
+{
+public:
+    static const uint32_t kInvalidSlot = 0xFFFFFFFFu;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> fTexture;  // default-heap texture
+    DXGI_FORMAT     fFormat;
+    uint32_t        fSrvSlot;   // index into the device's shader-visible SRV heap
+    plBitmap*       fOwner;
+
+    void                Link(plDX12TextureRef** back) { plDX12DeviceRef::Link((plDX12DeviceRef**)back); }
+    plDX12TextureRef*   GetNext() { return (plDX12TextureRef*)fNext; }
+
+    plDX12TextureRef()
+        : fFormat(DXGI_FORMAT_UNKNOWN), fSrvSlot(kInvalidSlot), fOwner()
+    { }
+
+    virtual ~plDX12TextureRef();
+    void Release() override;
+};
 
 //// plDX12VertexBufferRef ////////////////////////////////////////////////////
 class plDX12VertexBufferRef : public plDX12DeviceRef

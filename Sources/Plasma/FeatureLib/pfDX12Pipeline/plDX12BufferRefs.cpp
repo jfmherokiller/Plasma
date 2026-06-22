@@ -45,6 +45,27 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 #include "plDX12BufferRefs.h"
 
 #include "plDrawable/plGBufferGroup.h"
+#include "plGImage/plBitmap.h"
+
+//// plDX12TextureRef /////////////////////////////////////////////////////////
+plDX12TextureRef::~plDX12TextureRef()
+{
+    Release();
+}
+
+void plDX12TextureRef::Release()
+{
+    // Do NOT touch fOwner->SetDeviceRef() here: this ref is only ever destroyed
+    // because the owner is already dropping its reference (UnRef), and
+    // SetDeviceRef() would UnRef `this` again -> re-entrant destructor / crash.
+    // The base dtor unlinks us from the device's ref list.
+    fTexture.Reset();
+    // NOTE: the SRV heap slot (fSrvSlot) is intentionally not reclaimed yet -
+    // the device uses a simple bump allocator. Reclaiming slots is a TODO.
+    fSrvSlot = kInvalidSlot;
+
+    SetDirty(true);
+}
 
 //// plDX12VertexBufferRef ////////////////////////////////////////////////////
 plDX12VertexBufferRef::~plDX12VertexBufferRef()
@@ -54,15 +75,13 @@ plDX12VertexBufferRef::~plDX12VertexBufferRef()
 
 void plDX12VertexBufferRef::Release()
 {
+    // See plDX12TextureRef::Release - don't call back into the owner here
+    // (the owner is already dropping its reference; re-entrancy would crash).
     fBuffer.Reset();
     fView = {};
 
     delete[] fData;
     fData = nullptr;
-
-    // Drop our reference in the owning buffer group so it'll be rebuilt on next use.
-    if (fOwner && fOwner->GetVertexBufferRef(fIndex) == this)
-        fOwner->SetVertexBufferRef(fIndex, nullptr);
 
     SetDirty(true);
 }
@@ -75,12 +94,10 @@ plDX12IndexBufferRef::~plDX12IndexBufferRef()
 
 void plDX12IndexBufferRef::Release()
 {
+    // See plDX12TextureRef::Release - don't call back into the owner here.
     fBuffer.Reset();
     fView = {};
     fBufferSize = 0;
-
-    if (fOwner && fOwner->GetIndexBufferRef(fIndex) == this)
-        fOwner->SetIndexBufferRef(fIndex, nullptr);
 
     SetDirty(true);
 }
