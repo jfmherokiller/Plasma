@@ -1952,6 +1952,11 @@ PF_CONSOLE_CMD( Graphics, Windowed, "bool w", "Initialize Windowed Mode")
     plPipeline::fInitialPipeParams.Windowed = (bool) params[0];
 }
 
+PF_CONSOLE_CMD( Graphics, Borderless, "bool b", "Initialize borderless-windowed fullscreen (no resolution change). Takes precedence over Windowed.")
+{
+    plPipeline::fInitialPipeParams.Borderless = (bool) params[0];
+}
+
 PF_CONSOLE_CMD( Graphics, TextureQuality, "int quality", "Initialize texture quality")
 {
     int texqual = (int)params[0];

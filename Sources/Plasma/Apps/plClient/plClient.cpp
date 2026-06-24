@@ -469,6 +469,7 @@ void plClient::ISetGraphicsDefaults()
     plFileName graphicsIniFile = plFileName::Join(plFileSystem::GetInitPath(), "graphics.ini");
     IWriteDefaultGraphicsSettings(graphicsIniFile);
     plPipeline::fInitialPipeParams.Windowed = plPipeline::fDefaultPipeParams.Windowed;
+    plPipeline::fInitialPipeParams.Borderless = plPipeline::fDefaultPipeParams.Borderless;
     plPipeline::fInitialPipeParams.AntiAliasingAmount = plPipeline::fDefaultPipeParams.AntiAliasingAmount;
     plPipeline::fInitialPipeParams.AnisotropicLevel = plPipeline::fDefaultPipeParams.AnisotropicLevel;
     plPipeline::fInitialPipeParams.TextureQuality = plPipeline::fDefaultPipeParams.TextureQuality;
@@ -2017,8 +2018,10 @@ void plClient::ResizeDisplayDevice(int Width, int Height, bool Windowed)
 {
     IResizeWindow(Width, Height);
 
-    // Direct3D no longer uses exclusive fullscreen mode, ergo, we must resize the display
-    if (!Windowed)
+    // Direct3D no longer uses exclusive fullscreen mode, ergo, we must resize the display.
+    // Borderless-windowed fullscreen renders at the desktop's native resolution and must
+    // NOT change the desktop resolution.
+    if (!Windowed && !plPipeline::fInitialPipeParams.Borderless)
         IChangeResolution(Width, Height);
 
     IResizeNativeDisplayDevice(Width, Height, Windowed);
@@ -2149,6 +2152,7 @@ void plClient::IWriteDefaultGraphicsSettings(const plFileName& destFile)
     WriteInt(stream.get(), "Graphics.Height", plPipeline::fDefaultPipeParams.Height);
     WriteInt(stream.get(), "Graphics.ColorDepth", plPipeline::fDefaultPipeParams.ColorDepth);
     WriteBool(stream.get(), "Graphics.Windowed", plPipeline::fDefaultPipeParams.Windowed);
+    WriteBool(stream.get(), "Graphics.Borderless", plPipeline::fDefaultPipeParams.Borderless);
     WriteInt(stream.get(), "Graphics.AntiAliasAmount", plPipeline::fDefaultPipeParams.AntiAliasingAmount);
     WriteInt(stream.get(), "Graphics.AnisotropicLevel", plPipeline::fDefaultPipeParams.AnisotropicLevel );
     WriteInt(stream.get(), "Graphics.TextureQuality", plPipeline::fDefaultPipeParams.TextureQuality);
@@ -2171,7 +2175,8 @@ void plClient::WindowActivate(bool active)
 
         // Remember, we are no longer exclusive fullscreen, so we actually have to toggle the desktop resolution
         // whee? wait. WHEEE!
-        if (fPipeline->IsFullScreen())
+        // Borderless never changed the desktop resolution, so there's nothing to toggle on focus change.
+        if (fPipeline->IsFullScreen() && !plPipeline::fInitialPipeParams.Borderless)
             IChangeResolution(active ? fPipeline->Width() : 0, active ? fPipeline->Height() : 0);
     }
     fWindowActive = active;

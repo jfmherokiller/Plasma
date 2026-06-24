@@ -49,6 +49,7 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 #include <shellapi.h>
 
 #include "plClient.h"
+#include "plPipeline.h"
 #include "plWinDpi/plWinDpi.h"
 
 #include "pnNetCommon/plNetApp.h"
@@ -58,12 +59,19 @@ extern ITaskbarList3* gTaskbarList;
 
 void plClient::IResizeNativeDisplayDevice(int width, int height, bool windowed)
 {
+    // Borderless-windowed fullscreen: a borderless popup window that covers the
+    // entire monitor at its current desktop resolution, with no exclusive mode /
+    // resolution change. It takes precedence over the windowed flag. This is a
+    // pure window-level mode, so it works for every Windows backend (DX9/DX12/GL).
+    const bool borderless = plPipeline::fInitialPipeParams.Borderless;
+
     uint32_t winStyle, winExStyle;
-    if (windowed) {
+    if (windowed && !borderless) {
         // WS_VISIBLE appears necessary to avoid leaving behind framebuffer junk when going from windowed to a smaller window
         winStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
         winExStyle = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
     } else {
+        // Borderless popup (also the styling legacy fullscreen uses).
         winStyle = WS_VISIBLE;
         winExStyle = WS_EX_APPWINDOW;
     }
@@ -74,7 +82,27 @@ void plClient::IResizeNativeDisplayDevice(int width, int height, bool windowed)
 
     // The window rect will be (left, top, width, height)
     RECT winRect{ 0, 0, width, height };
-    if (windowed) {
+    if (borderless) {
+        // Cover the whole monitor the window currently lives on, at the desktop's
+        // native resolution (no mode switch). Honors multi-monitor setups.
+        HMONITOR monitor = MonitorFromWindow(fWindowHndl, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO moninfo;
+        memset(&moninfo, 0, sizeof(moninfo));
+        moninfo.cbSize = sizeof(moninfo);
+        if (GetMonitorInfo(monitor, &moninfo)) {
+            const int monW = moninfo.rcMonitor.right - moninfo.rcMonitor.left;
+            const int monH = moninfo.rcMonitor.bottom - moninfo.rcMonitor.top;
+            winRect.left = moninfo.rcMonitor.left;
+            winRect.top = moninfo.rcMonitor.top;
+            winRect.right = monW;       // SetWindowPos cx
+            winRect.bottom = monH;      // SetWindowPos cy
+
+            // Make the swapchain/backbuffer match the monitor so the image isn't
+            // stretched if the configured Width/Height differ from the desktop.
+            if (fPipeline && (monW != width || monH != height))
+                fPipeline->Resize((uint32_t)monW, (uint32_t)monH);
+        }
+    } else if (windowed) {
         if (GetClientRect(fWindowHndl, &winRect) != FALSE) {
             MapWindowPoints(fWindowHndl, nullptr, reinterpret_cast<LPPOINT>(&winRect), 2);
             winRect.right = winRect.left + width;

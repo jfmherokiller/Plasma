@@ -52,6 +52,7 @@ You can contact Cyan Worlds, Inc. by email legal@cyan.com
 #define DEFAULT_WIDTH 800
 #define DEFAULT_HEIGHT 600
 #define DEFAULT_WINDOWED false
+#define DEFAULT_BORDERLESS false
 #define DEFAULT_COLORDEPTH 32
 #define DEFAULT_ANTIALIASAMOUNT 0
 #define DEFAULT_ANISOLEVEL 0
@@ -98,6 +99,7 @@ struct PipelineParams
     Width(DEFAULT_WIDTH),
     Height(DEFAULT_HEIGHT),
     Windowed(DEFAULT_WINDOWED),
+    Borderless(DEFAULT_BORDERLESS),
     ColorDepth(DEFAULT_COLORDEPTH),
     AntiAliasingAmount(DEFAULT_ANTIALIASAMOUNT),
     AnisotropicLevel(DEFAULT_ANISOLEVEL),
@@ -115,6 +117,11 @@ struct PipelineParams
     int Width;
     int Height;
     bool Windowed;
+    // Borderless-windowed fullscreen: a borderless window covering the whole
+    // monitor at the desktop's native resolution, with NO exclusive-mode/desktop
+    // resolution change. Takes precedence over Windowed when true. Backend-agnostic
+    // (window-level), so it works for every Windows backend (DX9 / DX12 / GL).
+    bool Borderless;
     int ColorDepth;
     int AntiAliasingAmount;
     int AnisotropicLevel;
