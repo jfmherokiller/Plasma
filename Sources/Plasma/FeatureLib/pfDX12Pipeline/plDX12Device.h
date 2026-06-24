@@ -151,6 +151,11 @@ protected:
     uint32_t                                     fWhiteSrvSlot;
     std::vector<ComPtrResource>                  fPendingUploads;
 
+    // --- Raytracing / DXR (Phase 3) capability, probed once at init. ---
+    //     kNumFrames-independent; just records what the adapter can do so the
+    //     acceleration-structure / RT-pipeline work can gate on it later.
+    D3D12_RAYTRACING_TIER                        fRaytracingTier;
+
 public:
     plDX12Device();
     ~plDX12Device();
@@ -163,14 +168,23 @@ public:
     bool            IsWorldReady() const { return fWorldReady; }
     ID3D12Device*   GetDevice() const { return fD3DDevice.Get(); }
 
+    // --- Raytracing / DXR (Phase 3) ----------------------------------------
+    /** True if the adapter supports DXR (Tier 1.0+) — gate BLAS/TLAS + RT PSO on this. */
+    bool                  SupportsRaytracing() const { return fRaytracingTier >= D3D12_RAYTRACING_TIER_1_0; }
+    D3D12_RAYTRACING_TIER GetRaytracingTier() const { return fRaytracingTier; }
+
     // --- World geometry pass (Phase 2) -------------------------------------
     /** Bind the world root signature + PSO + triangle-list topology. Call once
      *  before a batch of DrawIndexedSpan() calls. */
     void SetupWorldPass();
     /** Draw one indexed span: push the MVP (16 floats, row-major) as root
-     *  constants, bind the texture SRV + buffers, and issue a DrawIndexedInstanced. */
+     *  constants, bind the texture SRV + buffers, and issue a DrawIndexedInstanced.
+     *  @param useVtxColor  1 -> the shader modulates the texture by the per-vertex
+     *                      (preshaded / lightmapped) diffuse color; 0 -> by matColor
+     *                      (material-lit, e.g. GUI). See plSpan::kLiteMask. */
     void DrawIndexedSpan(const D3D12_VERTEX_BUFFER_VIEW& vb, const D3D12_INDEX_BUFFER_VIEW& ib,
-                         const float* mvp, const float* matColor, D3D12_GPU_DESCRIPTOR_HANDLE texSrv,
+                         const float* mvp, const float* matColor, float useVtxColor,
+                         D3D12_GPU_DESCRIPTOR_HANDLE texSrv,
                          int blendMode, uint32_t indexCount, uint32_t startIndex);
 
     /**

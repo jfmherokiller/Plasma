@@ -112,8 +112,10 @@ public:
     void LoadResources() override;
     void SetZBiasScale(float scale) override;
     float GetZBiasScale() const override;
-    void SetWorldToCamera(const hsMatrix44& w2c, const hsMatrix44& c2w) override;
-    void RefreshScreenMatrices() override;
+    // NOTE: SetWorldToCamera / RefreshScreenMatrices are intentionally NOT
+    // overridden here -- the pl3DPipeline base template implementations update
+    // fView (the camera/projection transforms RenderSpans reads each frame).
+    // Earlier empty stubs shadowed them, which froze the camera (no movement).
     void SubmitClothingOutfit(plClothingOutfit* co) override;
     bool SetGamma(float eR, float eG, float eB) override;
     bool SetGamma(const uint16_t* const tabR, const uint16_t* const tabG, const uint16_t* const tabB) override;

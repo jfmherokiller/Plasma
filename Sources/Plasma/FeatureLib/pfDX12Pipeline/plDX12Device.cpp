@@ -82,7 +82,8 @@ plDX12Device::plDX12Device()
       fSrvIncrement(),
       fSrvCapacity(2048),
       fSrvNextFree(),
-      fWhiteSrvSlot(plDX12TextureRef::kInvalidSlot)
+      fWhiteSrvSlot(plDX12TextureRef::kInvalidSlot),
+      fRaytracingTier(D3D12_RAYTRACING_TIER_NOT_SUPPORTED)
 {
     fFenceValue = 0;
 
@@ -165,6 +166,26 @@ bool plDX12Device::InitDevice(HWND window, uint32_t width, uint32_t height, bool
 
     DX_FAIL(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&fD3DDevice)),
             ST_LITERAL("Failed to create D3D12 device"));
+
+    // --- Phase 3 (DXR) capability probe ------------------------------------
+    // Ask the device whether it supports hardware ray tracing. This is purely
+    // informational right now: it records the tier so the acceleration-structure
+    // / RT-pipeline work can gate on SupportsRaytracing(). Failing the query just
+    // leaves the tier at NOT_SUPPORTED (older driver / no ID3D12Device5).
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 opt5 = {};
+        if (SUCCEEDED(fD3DDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,
+                                                      &opt5, sizeof(opt5)))) {
+            fRaytracingTier = opt5.RaytracingTier;
+        }
+#ifndef PLASMA_EXTERNAL_RELEASE
+        OutputDebugStringA(SupportsRaytracing()
+            ? (fRaytracingTier >= D3D12_RAYTRACING_TIER_1_1
+                ? "[plDX12Device] DXR supported: Raytracing Tier 1.1\n"
+                : "[plDX12Device] DXR supported: Raytracing Tier 1.0\n")
+            : "[plDX12Device] DXR NOT supported on this adapter (Tier <1.0)\n");
+#endif
+    }
 
     // Direct command queue.
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
@@ -324,13 +345,17 @@ bool plDX12Device::ICreateDepthBuffer()
 // Phase 2: world geometry pass
 // ===========================================================================
 namespace {
-    // World shader: transform by a row-major MVP (root constants) and output
-    // texture * material color (see plDX12Pipeline::RenderSpans for how matColor
-    // is chosen). NOTE: vertex color is passed through but intentionally unused
-    // for now -- a correct material/lighting model is future work.
+    // World shader: transform by a row-major MVP (root constants) and modulate a
+    // texture by a per-span diffuse color. The diffuse SOURCE depends on the
+    // span's lighting method (plSpan::kLiteMask), passed in shadeParams.x:
+    //   0 -> material-lit (GUI / kLiteMaterial): use matColor (layer color/opacity).
+    //   1 -> vertex-lit  (kLiteVtxPreshaded / kLiteVtxNonPreshaded): use the
+    //        per-vertex diffuse, which already carries the baked / lightmapped
+    //        lighting. This is what makes age geometry render lit instead of flat.
+    // Mirrors the legacy fixed-function DIFFUSEMATERIALSOURCE = MATERIAL vs COLOR1.
     const char* kWorldHLSL = R"(
         cbuffer Transforms : register(b0) { row_major float4x4 mvp; };
-        cbuffer Material   : register(b1) { float4 matColor; };
+        cbuffer Material   : register(b1) { float4 matColor; float4 shadeParams; };
         Texture2D    gTex : register(t0);
         SamplerState gSmp : register(s0);
 
@@ -346,10 +371,16 @@ namespace {
         }
 
         float4 PSMain(PSInput input) : SV_TARGET {
-            // matColor carries the layer color/opacity. For textured spans the
-            // caller sets rgb=white so the texture shows through; for untextured
-            // spans rgb is the material color. Alpha is always the layer opacity.
-            return gTex.Sample(gSmp, input.uv) * matColor;
+            float4 base;
+            if (shadeParams.x > 0.5f) {
+                // Vertex-lit: per-vertex diffuse carries baked/lightmapped color.
+                base = input.color;
+                base.a *= matColor.a;   // fold in the layer opacity
+            } else {
+                // Material-lit (GUI/default): texture modulated by the layer color.
+                base = matColor;
+            }
+            return gTex.Sample(gSmp, input.uv) * base;
         }
     )";
 }
@@ -385,9 +416,9 @@ bool plDX12Device::ICreateWorldPipeline()
     rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
 
     rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    rootParams[1].Constants.ShaderRegister = 1;   // b1: material color (rgba)
+    rootParams[1].Constants.ShaderRegister = 1;   // b1: matColor(4) + shadeParams(4)
     rootParams[1].Constants.RegisterSpace = 0;
-    rootParams[1].Constants.Num32BitValues = 4;
+    rootParams[1].Constants.Num32BitValues = 8;
     rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     rootParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -536,7 +567,8 @@ void plDX12Device::SetupWorldPass()
 }
 
 void plDX12Device::DrawIndexedSpan(const D3D12_VERTEX_BUFFER_VIEW& vb, const D3D12_INDEX_BUFFER_VIEW& ib,
-                                   const float* mvp, const float* matColor, D3D12_GPU_DESCRIPTOR_HANDLE texSrv,
+                                   const float* mvp, const float* matColor, float useVtxColor,
+                                   D3D12_GPU_DESCRIPTOR_HANDLE texSrv,
                                    int blendMode, uint32_t indexCount, uint32_t startIndex)
 {
     if (!fRecording || !fWorldReady || indexCount == 0)
@@ -546,8 +578,12 @@ void plDX12Device::DrawIndexedSpan(const D3D12_VERTEX_BUFFER_VIEW& vb, const D3D
         blendMode = kDX12BlendOpaque;
     fCmdList->SetPipelineState(fWorldPSO[blendMode].Get());
 
+    // b1 = matColor (4 floats @ offset 0) + shadeParams (4 floats @ offset 4);
+    // shadeParams.x selects the diffuse source (1 = per-vertex, 0 = material).
+    const float shadeParams[4] = { useVtxColor, 0.f, 0.f, 0.f };
     fCmdList->SetGraphicsRoot32BitConstants(0, 16, mvp, 0);
     fCmdList->SetGraphicsRoot32BitConstants(1, 4, matColor, 0);
+    fCmdList->SetGraphicsRoot32BitConstants(1, 4, shadeParams, 4);
     if (texSrv.ptr)
         fCmdList->SetGraphicsRootDescriptorTable(2, texSrv);
     fCmdList->IASetVertexBuffers(0, 1, &vb);

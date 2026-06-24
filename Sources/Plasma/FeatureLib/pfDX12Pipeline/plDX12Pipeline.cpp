@@ -354,12 +354,6 @@ float plDX12Pipeline::GetZBiasScale() const
     return 0.0f;
 }
 
-void plDX12Pipeline::SetWorldToCamera(const hsMatrix44& w2c, const hsMatrix44& c2w)
-{}
-
-void plDX12Pipeline::RefreshScreenMatrices()
-{}
-
 void plDX12Pipeline::SubmitClothingOutfit(plClothingOutfit* co)
 {}
 
@@ -436,6 +430,18 @@ void plDX12Pipeline::RenderSpans(plDrawableSpans* ice, const std::vector<int16_t
         if (!vRef || !iRef || !vRef->fBuffer || !iRef->fBuffer)
             continue;
 
+        // Pick the diffuse SOURCE from the span's lighting method (kLiteMask),
+        // mirroring the legacy fixed-function pipeline:
+        //   kLiteMaterial      -> material-lit  (GUI/default): modulate by matColor.
+        //   kLiteVtxPreshaded  -> vertex-lit    (particles, baked lighting).
+        //   kLiteVtxNonPreshaded-> vertex-lit   (runtime-lit / lightmapped age geo).
+        // The vertex-lit modes carry their lighting in the per-vertex diffuse, so
+        // we tell the shader to use it (useVtxColor=1). Without this, age geometry
+        // renders flat/grey because the baked vertex lighting is discarded.
+        const uint32_t liteMethod = baseSpan->fProps & plSpan::kLiteMask;
+        const bool vtxLit = (liteMethod == plSpan::kLiteVtxPreshaded) ||
+                            (liteMethod == plSpan::kLiteVtxNonPreshaded);
+
         // Resolve the base-layer texture + blend mode for this span's material
         // (first cut: layer 0 only; falls back to a white texture if none).
         plDX12TextureRef* texRef = nullptr;
@@ -458,13 +464,14 @@ void plDX12Pipeline::RenderSpans(plDrawableSpans* ice, const std::vector<int16_t
                     texRef = static_cast<plDX12TextureRef*>(layer->GetTexture()->GetDeviceRef());
                 }
 
-                // Color/opacity modulation. Alpha is always the layer opacity
-                // (this is what makes the opacity-0 panel quads vanish instead of
-                // rendering as opaque white). For untextured spans, take rgb from
-                // the material color; textured spans keep rgb=white so the texture
-                // shows through (their material color is black here).
+                // Alpha is always the layer opacity (this is what makes opacity-0
+                // panel quads vanish instead of rendering opaque). For vertex-lit
+                // spans the shader takes rgb from the vertex diffuse, so matColor.rgb
+                // stays white (it only contributes the opacity via alpha). For
+                // material-lit untextured spans, take rgb from the material color;
+                // textured material spans keep white so the texture shows through.
                 matColor[3] = layer->GetOpacity();
-                if (!texRef) {
+                if (!vtxLit && !texRef) {
                     const hsColorRGBA& c = layer->GetPreshadeColor();
                     matColor[0] = c.r;
                     matColor[1] = c.g;
@@ -477,7 +484,8 @@ void plDX12Pipeline::RenderSpans(plDrawableSpans* ice, const std::vector<int16_t
         // MVP = projection * worldToCamera * localToWorld (Plasma M*v convention).
         hsMatrix44 mvp = projToNDC * worldToCam * span->fLocalToWorld;
 
-        fDevice.DrawIndexedSpan(vRef->fView, iRef->fView, &mvp.fMap[0][0], matColor, texSrv, blendMode,
+        fDevice.DrawIndexedSpan(vRef->fView, iRef->fView, &mvp.fMap[0][0], matColor,
+                                vtxLit ? 1.f : 0.f, texSrv, blendMode,
                                 span->fILength, span->fIPackedIdx);
     }
 }
